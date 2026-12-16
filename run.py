@@ -633,6 +633,26 @@ class Scheduler:
         return not self.failed and not left
 
 
+def attended(scheduler):
+    """Run the jobs, and stop the running ones before this process ends early.
+
+    The jobs are in sessions of their own. Without the handlers below, kill and a closed terminal would end this
+    process alone, and its jobs would keep their GPUs while the next run starts the same jobs again.
+    """
+    def interrupt(*_):
+        raise KeyboardInterrupt
+
+    for name in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), interrupt)
+    try:
+        return scheduler.run()
+    except KeyboardInterrupt:
+        print("stopping the running jobs", flush=True)
+        scheduler.stop()
+        raise SystemExit(130)
+
+
 def workers_from(args):
     """The --worker servers, with the same repository, run folder and Python paths unless given."""
     root = args.worker_dir or ROOT.as_posix()
@@ -744,13 +764,7 @@ def main():
         only = set(args.only.split(",")) if args.only else None
         if only and only-set(known):
             raise SystemExit(f"Unknown jobs {only-set(known)}")
-        scheduler = Scheduler(cfg, jobs, gpus, only, cluster)
-        try:
-            ok &= scheduler.run()
-        except KeyboardInterrupt:
-            print("stopping the running jobs", flush=True)
-            scheduler.stop()
-            raise SystemExit(130)
+        ok &= attended(Scheduler(cfg, jobs, gpus, only, cluster))
     raise SystemExit(0 if ok else 1)
 
 
