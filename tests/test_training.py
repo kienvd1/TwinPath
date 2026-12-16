@@ -10,11 +10,11 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from tests.helpers import CORPUS, config, rows, write_data
+from tests.helpers import CORPUS, checkpoints, config, rows, tiny, write_data
 from twinpath import config as settings
 from twinpath import analysis, dense, prefs, read, sample, score, weights
 from twinpath.events import event_probs
-from twinpath.lm import Updater, frozen, schedule
+from twinpath.lm import Updater, core, frozen, schedule, trainable
 from twinpath.spans import preference_weights
 from twinpath.text import answer_ids, prompt_ids, stop_ids, tokenizer
 
@@ -554,6 +554,58 @@ class UpdaterTest(unittest.TestCase):
             if fail:
                 self.assertEqual(updater.budget, 2048)
         torch.testing.assert_close(*results)
+
+    def test_automatic_checkpointing_is_off_until_memory_runs_short(self):
+        with tempfile.TemporaryDirectory() as root:
+            student, _ = checkpoints(root)
+            self.assertFalse(trainable(student, CPU, checkpointing=False).is_gradient_checkpointing)
+            self.assertFalse(trainable(student, CPU, checkpointing="auto").is_gradient_checkpointing)
+            self.assertTrue(trainable(student, CPU, checkpointing=True).is_gradient_checkpointing)
+
+    def test_automatic_checkpointing_starts_when_a_quarter_of_the_budget_does_not_fit(self):
+        from types import SimpleNamespace
+        options = SimpleNamespace(optimizer="adamw", lr=.1, weight_decay=0.0, tokens=4096, warmup=0.0, max_grad_norm=1.0,
+                                  checkpointing="auto")
+        ids = torch.randint(0, 50, (8, 6), generator=torch.Generator().manual_seed(0))
+        found = {}
+        for fits in (4096, 1024, 0):   # the largest budget that fits while every activation is kept
+            model = tiny(50, 16, 0, 1).train()
+            updater = Updater(model, options, 10)
+
+            def loss(group):
+                if not model.is_gradient_checkpointing and updater.budget > fits:
+                    raise torch.cuda.OutOfMemoryError("test")
+                return model(input_ids=ids[group]).logits.float().logsumexp(-1).sum()/8, {}
+            updater.update(lambda budget: torch.arange(8).split(8 if budget == 4096 else 3), loss)
+            found[fits] = (model.is_gradient_checkpointing, updater.budget)
+            gradient = torch.cat([p.grad.flatten() for p in model.parameters()])
+            torch.testing.assert_close(gradient, found.setdefault("gradient", gradient), rtol=1e-4, atol=1e-6)
+            self.assertGreater(gradient.abs().max().item(), 1e-3)
+        # Two halvings are cheaper than recomputing every layer. After that, checkpointing brings the full budget back.
+        self.assertEqual((found[4096], found[1024], found[0]), ((False, 4096), (False, 1024), (True, 4096)))
+
+    def test_checkpointing_switched_on_late_keeps_the_gradient_of_an_adapter(self):
+        from types import SimpleNamespace
+        options = SimpleNamespace(optimizer="adamw", lr=.1, weight_decay=0.0, tokens=4096, warmup=0.0, max_grad_norm=1.0,
+                                  checkpointing="auto")
+        ids = torch.randint(0, 50, (4, 6), generator=torch.Generator().manual_seed(0))
+        with tempfile.TemporaryDirectory() as root:
+            _, teacher = checkpoints(root)
+            gradients = []
+            for fits in (True, False):
+                torch.manual_seed(0)   # the same random adapter both times
+                model = trainable(teacher, CPU, rank=4, checkpointing="auto")
+                updater = Updater(model, options, 10)
+
+                def loss(group):
+                    if not fits and not core(model).is_gradient_checkpointing:
+                        raise torch.cuda.OutOfMemoryError("test")
+                    return model(input_ids=ids[group]).logits.float().logsumexp(-1).sum()/4, {}
+                updater.update(lambda budget: [torch.arange(4)], loss)
+                self.assertEqual(core(model).is_gradient_checkpointing, not fits)
+                gradients.append(torch.cat([p.grad.flatten() for p in updater.params]))
+            torch.testing.assert_close(gradients[1], gradients[0], rtol=1e-4, atol=1e-6)
+            self.assertGreater(gradients[0].abs().max().item(), 1e-4)
 
 
 if __name__ == "__main__":
