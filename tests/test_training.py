@@ -14,7 +14,7 @@ from tests.helpers import CORPUS, checkpoints, config, rows, tiny, write_data
 from twinpath import config as settings
 from twinpath import analysis, dense, prefs, read, sample, score, weights
 from twinpath.events import event_probs
-from twinpath.lm import Updater, core, frozen, schedule, trainable
+from twinpath.lm import Updater, core, final_states, frozen, schedule, similar, trainable
 from twinpath.spans import preference_weights
 from twinpath.text import answer_ids, prompt_ids, stop_ids, tokenizer
 
@@ -524,6 +524,41 @@ class TargetTest(unittest.TestCase):
             self.assertEqual(logp.grad[2].item(), 0)
             if not still:   # the preferred answer of a prompt becomes more likely
                 self.assertTrue(logp.grad[0] < 0 < logp.grad[1] and logp.grad[3] > 0 > logp.grad[4])
+
+
+class ForwardTest(unittest.TestCase):
+    def test_sequences_of_similar_length_share_a_forward_pass(self):
+        lengths = [600, 40, 580, 50, 45, 610]
+        self.assertEqual(similar(lengths, 100), [[0, 2, 5], [1, 3, 4]])
+        self.assertEqual(similar(lengths, 10**6), [[0, 1, 2, 3, 4, 5]])   # a split must save more than it costs
+        self.assertEqual(similar([7, 7, 7], 1), [[0, 1, 2]])
+        self.assertEqual(similar([9], 1), [[0]])
+        rng = random.Random(0)
+        for _ in range(50):   # never worse than one forward pass, and every sequence exactly once
+            lengths = [rng.randrange(1, 700) for _ in range(rng.randrange(1, 40))]
+            cost = rng.choice([1, 64, 2048])
+            groups = similar(lengths, cost)
+            self.assertEqual(sorted(i for g in groups for i in g), list(range(len(lengths))))
+            padded = sum(max(lengths[i] for i in g)*len(g)+cost for g in groups)
+            self.assertLessEqual(padded, max(lengths)*len(lengths)+cost)
+
+    def test_states_and_gradients_do_not_depend_on_the_split(self):
+        rng = random.Random(0)
+        sequences = [[rng.randrange(60) for _ in range(n)] for n in (30, 4, 28, 5, 6, 31, 17)]
+        rows = [i for i, s in enumerate(sequences) for _ in s][::-1]   # positions in any order
+        columns = [k for s in sequences for k in range(len(s))][::-1]
+        self.assertGreater(len(similar([len(s) for s in sequences], 1)), 2)
+        found = []
+        for cost in (10**9, 1):
+            model = tiny(60, 16, 3, 1).train()
+            states = final_states(model, sequences, rows, columns, cost)
+            (states*torch.linspace(-1, 1, states.numel()).reshape(states.shape)).sum().backward()
+            # The output layer comes after these states, so it has no gradient here.
+            found.append((states.detach(), torch.cat([p.grad.flatten() for p in model.model.parameters()])))
+        self.assertEqual(found[0][0].shape, (len(rows), 16))
+        torch.testing.assert_close(found[1][0], found[0][0], rtol=1e-4, atol=1e-5)
+        torch.testing.assert_close(found[1][1], found[0][1], rtol=1e-4, atol=1e-5)
+        self.assertGreater(found[0][1].abs().max().item(), 1e-3)
 
 
 class UpdaterTest(unittest.TestCase):
