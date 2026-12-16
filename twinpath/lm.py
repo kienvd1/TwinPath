@@ -75,7 +75,7 @@ def trainable(name, dev, *, rank=0, checkpointing=False):
     for module in model.modules():
         if isinstance(module, torch.nn.Dropout):
             module.p = 0.0
-    if checkpointing not in (True, False, "auto"):
+    if not (isinstance(checkpointing, bool) or checkpointing == "auto"):   # 1 equals True and would switch nothing on
         raise ValueError(f"Unknown checkpointing setting {checkpointing!r}")
     if checkpointing is True:
         checkpoint_layers(model)
@@ -153,9 +153,10 @@ def final_states(model, sequences, rows, columns, cost=None, stems=None):
     dev = next(model.parameters()).device
     base = core(model)
     body = getattr(base, base.base_model_prefix)
+    # Only PyTorch's scaled dot-product attention takes the mask of booleans that packed builds.
+    share = stems is not None and SHARE_PROMPTS and getattr(base.config, "_attn_implementation", None) == "sdpa"
     found = {}
     for i, sequence in enumerate(sequences):
-        share = stems is not None and SHARE_PROMPTS
         found.setdefault((stems[i], tuple(sequence[:stems[i]])) if share else i, []).append(i)
     trees, lengths = [], []
     stem, start, line, batch = ([0]*len(sequences) for _ in range(4))   # of every sequence, see below
