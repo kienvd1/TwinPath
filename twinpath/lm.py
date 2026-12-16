@@ -48,8 +48,16 @@ def frozen(name, dev, adapter=None):
     return model.eval().requires_grad_(False)
 
 
+def checkpoint_layers(model):
+    """Recompute every layer in the backward pass instead of keeping its activations: less memory, one more forward."""
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+
+
 def trainable(name, dev, *, rank=0, checkpointing=False):
-    """FP32 weights for full fine-tuning, or LoRA weights in FP32 on a frozen BF16 model."""
+    """FP32 weights for full fine-tuning, or LoRA weights in FP32 on a frozen BF16 model.
+
+    checkpointing is true, false or "auto". With "auto" the model starts without it and the Updater switches it on
+    if the GPU memory turns out too small. The gradients are the same either way."""
     if rank:
         from peft import LoraConfig, get_peft_model
         model = frozen(name, dev)
@@ -61,8 +69,10 @@ def trainable(name, dev, *, rank=0, checkpointing=False):
     for module in model.modules():
         if isinstance(module, torch.nn.Dropout):
             module.p = 0.0
-    if checkpointing:
-        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    if checkpointing not in (True, False, "auto"):
+        raise ValueError(f"Unknown checkpointing setting {checkpointing!r}")
+    if checkpointing is True:
+        checkpoint_layers(model)
     return model.train()
 
 
@@ -134,6 +144,10 @@ class Updater:
 
     loss(group) returns the summed loss of a micro-batch, already divided by the size of the update. The gradients do
     not depend on how an update is cut into micro-batches, so a smaller budget changes speed and memory only.
+
+    With checkpointing "auto", the budget is halved twice at most. Small micro-batches cost little, while gradient
+    checkpointing computes every forward pass twice. If a quarter of the budget does not fit either, checkpointing
+    is switched on for the rest of the job and the full budget comes back.
     """
 
     def __init__(self, model, settings, total, offset=0, rewarm=0):
@@ -141,6 +155,7 @@ class Updater:
         self.opt = optimizer(self.params, settings)
         self.settings, self.total, self.offset, self.rewarm = settings, total, offset, rewarm
         self.budget, self.step = settings.tokens, 0
+        self.model, self.spare = model, getattr(settings, "checkpointing", False) == "auto"
 
     def update(self, group_of, loss):
         """group_of(budget) yields micro-batches. loss(group) returns (loss tensor, dict of floats)."""
@@ -148,13 +163,19 @@ class Updater:
             try:
                 return self._apply(self._backward(group_of(self.budget), loss))
             except torch.cuda.OutOfMemoryError:
-                if self.budget <= 1024 or self._applying:
+                if self._applying or (self.budget <= 1024 and not self.spare):
                     raise
             # Outside the handler the failed graph has no references left, so its memory can be released.
             self.opt.zero_grad(set_to_none=True)
             free()
-            self.budget //= 2
-            print(f"out of memory, retrying with {self.budget} tokens per micro-batch", flush=True)
+            if self.spare and self.budget//2 < max(1024, self.settings.tokens//4):
+                checkpoint_layers(self.model)
+                self.spare, self.budget = False, self.settings.tokens
+                print(f"out of memory, switching gradient checkpointing on, with {self.budget} tokens per micro-batch",
+                      flush=True)
+            else:
+                self.budget //= 2
+                print(f"out of memory, retrying with {self.budget} tokens per micro-batch", flush=True)
 
     def _backward(self, groups, loss):
         self._applying = False

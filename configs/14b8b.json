@@ -4,10 +4,10 @@
   "student_base": "unsloth/Meta-Llama-3.1-8B",
   "student_sft": "xsample/Llama-3.1-MIG-Tulu-3-8B-SFT",
   "paper": "14b8b",
-  "teacher_dpo": {"checkpointing": true},
-  "student_pref": {"optimizer": "adamw8bit", "checkpointing": true, "tokens": 12288},
+  "teacher_dpo": {"checkpointing": "auto"},
+  "student_pref": {"optimizer": "adamw8bit", "checkpointing": "auto", "tokens": 12288},
   "twinpath": {
-    "optimizer": "adamw8bit", "checkpointing": true, "tokens": 12288, "chunk": 1024,
+    "optimizer": "adamw8bit", "checkpointing": "auto", "tokens": 12288, "chunk": 1024,
     "grid": {"tp_bounded": {"lr": 1e-6}}
   }
 }
