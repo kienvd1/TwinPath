@@ -2,6 +2,8 @@
 import json
 import math
 import os
+import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -212,6 +214,49 @@ class SchedulerTest(unittest.TestCase):
         jobs = [self.job("a"), self.job("b", ["a"])]
         self.assertFalse(run.Scheduler(self.cfg, jobs, ["0"], {"b"}).run())
         self.assertFalse(self.record.exists())
+
+
+@unittest.skipUnless(os.name == "posix", "needs POSIX signals and process groups")
+class StopTest(unittest.TestCase):
+    """Jobs run in sessions of their own, so nothing but the coordinator can take them along when it ends."""
+
+    def stopped_by(self, number):
+        with tempfile.TemporaryDirectory() as root:
+            pid = Path(root)/"pid"
+            job = f"import os, pathlib, time; pathlib.Path({str(pid)!r}).write_text(str(os.getpid())); time.sleep(300)"
+            script = ("import pathlib, sys; import run; from twinpath import config as settings; "
+                      "cfg = settings.namespace({'pair': 'tiny'}); "
+                      f"cfg.out = pathlib.Path({root!r})/'tiny'; "
+                      f"jobs = [run.Job('sleep', [sys.executable, '-c', {job!r}], [], False)]; "
+                      "run.attended(run.Scheduler(cfg, jobs, []))")
+            coordinator = subprocess.Popen([sys.executable, "-c", script], cwd=settings.ROOT, stdout=subprocess.DEVNULL)
+            self.addCleanup(coordinator.kill)
+            for _ in range(300):
+                if pid.exists() and pid.read_text():
+                    break
+                time.sleep(.1)
+            job_pid = int(pid.read_text())
+            self.addCleanup(lambda: os.kill(job_pid, signal.SIGKILL) if alive(job_pid) else None)
+            coordinator.send_signal(number)
+            code = coordinator.wait(timeout=90)
+            return code, alive(job_pid)
+
+    def test_ctrl_c_stops_the_running_jobs(self):
+        self.assertEqual(self.stopped_by(signal.SIGINT), (130, False))
+
+    def test_kill_stops_the_running_jobs(self):
+        self.assertEqual(self.stopped_by(signal.SIGTERM), (130, False))
+
+    def test_a_closed_terminal_stops_the_running_jobs(self):
+        self.assertEqual(self.stopped_by(signal.SIGHUP), (130, False))
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
 
 
 def judged(n, reward, length, ended=1.0, seed=0):
