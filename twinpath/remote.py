@@ -158,8 +158,12 @@ def run(folder, manifest, command):
                 os.killpg(child.pid, signal.SIGTERM)
 
     def end_of_input():
+        # Read the descriptor itself. A thread that waits inside sys.stdin.buffer holds that object's lock, and
+        # Python then aborts at exit ("could not acquire lock for <stdin>"), which turns a finished job into a failed one.
         with contextlib.suppress(OSError, ValueError):
-            sys.stdin.buffer.read()
+            descriptor = sys.stdin.fileno()
+            while os.read(descriptor, 65536):
+                pass
         stop()
 
     for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
