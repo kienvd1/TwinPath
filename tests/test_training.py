@@ -3,6 +3,7 @@ import math
 import random
 import shutil
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 
@@ -526,6 +527,19 @@ class TargetTest(unittest.TestCase):
                 self.assertTrue(logp.grad[0] < 0 < logp.grad[1] and logp.grad[3] > 0 > logp.grad[4])
 
 
+def exact(model):
+    """The model in double precision throughout, where two ways to compute the same gradient agree to many digits on
+    any machine. Llama's norm computes in single precision whatever its input, and a gradient that is summed before
+    the norm (a shared prompt) then rounds differently from one that is summed after it (one copy per answer)."""
+    def forward(self, hidden_states):
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        return self.weight*(hidden_states*torch.rsqrt(variance+self.variance_epsilon))
+    for module in model.modules():
+        if type(module).__name__.endswith("RMSNorm"):
+            module.forward = types.MethodType(forward, module)
+    return model.double()
+
+
 class ForwardTest(unittest.TestCase):
     def test_sequences_of_similar_length_share_a_forward_pass(self):
         lengths = [600, 40, 580, 50, 45, 610]
@@ -550,14 +564,15 @@ class ForwardTest(unittest.TestCase):
         self.assertGreater(len(similar([len(s) for s in sequences], 1)), 2)
         found = []
         for cost in (10**9, 1):
-            model = tiny(60, 16, 3, 1).train()
+            # The order of the additions depends on the shape of a pass and on the machine.
+            model = exact(tiny(60, 16, 3, 1).train())
             states = final_states(model, sequences, rows, columns, cost)
-            (states*torch.linspace(-1, 1, states.numel()).reshape(states.shape)).sum().backward()
+            (states*torch.linspace(-1, 1, states.numel(), dtype=states.dtype).reshape(states.shape)).sum().backward()
             # The output layer comes after these states, so it has no gradient here.
             found.append((states.detach(), torch.cat([p.grad.flatten() for p in model.model.parameters()])))
         self.assertEqual(found[0][0].shape, (len(rows), 16))
-        torch.testing.assert_close(found[1][0], found[0][0], rtol=1e-4, atol=1e-5)
-        torch.testing.assert_close(found[1][1], found[0][1], rtol=1e-4, atol=1e-5)
+        torch.testing.assert_close(found[1][0], found[0][0], rtol=1e-9, atol=1e-9)
+        torch.testing.assert_close(found[1][1], found[0][1], rtol=1e-9, atol=1e-9)
         self.assertGreater(found[0][1].abs().max().item(), 1e-3)
 
 
@@ -577,20 +592,29 @@ class SharedPromptTest(unittest.TestCase):
         random.Random(2).shuffle(places)
         self.rows, self.columns = [i for i, _ in places], [k for _, k in places]
 
-    def run_once(self, stems, cost):
-        model, computed = tiny(60, 16, 3, 1).train(), []
+    def run_once(self, stems, cost, attention=None):
+        model, computed = exact(tiny(60, 16, 3, 1).train()), []
+        if attention:
+            model.config._attn_implementation = attention
         model.model.embed_tokens.register_forward_hook(lambda module, inputs, output: computed.append(inputs[0].numel()))
         states = final_states(model, self.sequences, self.rows, self.columns, cost, stems)
-        (states*torch.linspace(-1, 1, states.numel()).reshape(states.shape)).sum().backward()
+        (states*torch.linspace(-1, 1, states.numel(), dtype=states.dtype).reshape(states.shape)).sum().backward()
         return states.detach(), torch.cat([p.grad.flatten() for p in model.model.parameters()]), sum(computed)
 
     def test_states_and_gradients_equal_those_of_separate_sequences(self):
         apart = self.run_once(None, 10**9)
         for cost in (10**9, 1):
             shared = self.run_once(self.stems, cost)
-            torch.testing.assert_close(shared[0], apart[0], rtol=1e-4, atol=1e-5)
-            torch.testing.assert_close(shared[1], apart[1], rtol=1e-4, atol=1e-5)
+            torch.testing.assert_close(shared[0], apart[0], rtol=1e-9, atol=1e-9)
+            torch.testing.assert_close(shared[1], apart[1], rtol=1e-9, atol=1e-9)
         self.assertGreater(apart[1].abs().max().item(), 1e-3)
+
+    def test_attention_that_cannot_read_the_mask_computes_every_sequence_apart(self):
+        # Only PyTorch's scaled dot-product attention takes a mask of booleans. The others add the mask to the scores.
+        apart, shared = self.run_once(None, 10**9, "eager"), self.run_once(self.stems, 10**9, "eager")
+        torch.testing.assert_close(shared[0], apart[0], rtol=1e-9, atol=1e-9)
+        torch.testing.assert_close(shared[1], apart[1], rtol=1e-9, atol=1e-9)
+        self.assertEqual(shared[2], apart[2])
 
     def test_a_shared_prompt_is_computed_once(self):
         longest = max(map(len, self.sequences))
@@ -645,6 +669,9 @@ class UpdaterTest(unittest.TestCase):
             self.assertFalse(trainable(student, CPU, checkpointing=False).is_gradient_checkpointing)
             self.assertFalse(trainable(student, CPU, checkpointing="auto").is_gradient_checkpointing)
             self.assertTrue(trainable(student, CPU, checkpointing=True).is_gradient_checkpointing)
+            for other in (1, 0, "true", None):   # 1 equals True, and would switch nothing on
+                with self.assertRaises(ValueError):
+                    trainable(student, CPU, checkpointing=other)
 
     def test_automatic_checkpointing_starts_when_a_quarter_of_the_budget_does_not_fit(self):
         from types import SimpleNamespace
@@ -653,17 +680,17 @@ class UpdaterTest(unittest.TestCase):
         ids = torch.randint(0, 50, (8, 6), generator=torch.Generator().manual_seed(0))
         found = {}
         for fits in (4096, 1024, 0):   # the largest budget that fits while every activation is kept
-            model = tiny(50, 16, 0, 1).train()
+            model = exact(tiny(50, 16, 0, 1).train())   # the micro-batches differ
             updater = Updater(model, options, 10)
 
             def loss(group):
                 if not model.is_gradient_checkpointing and updater.budget > fits:
                     raise torch.cuda.OutOfMemoryError("test")
-                return model(input_ids=ids[group]).logits.float().logsumexp(-1).sum()/8, {}
+                return model(input_ids=ids[group]).logits.logsumexp(-1).sum()/8, {}
             updater.update(lambda budget: torch.arange(8).split(8 if budget == 4096 else 3), loss)
             found[fits] = (model.is_gradient_checkpointing, updater.budget)
             gradient = torch.cat([p.grad.flatten() for p in model.parameters()])
-            torch.testing.assert_close(gradient, found.setdefault("gradient", gradient), rtol=1e-4, atol=1e-6)
+            torch.testing.assert_close(gradient, found.setdefault("gradient", gradient), rtol=1e-9, atol=1e-9)
             self.assertGreater(gradient.abs().max().item(), 1e-3)
         # Two halvings are cheaper than recomputing every layer. After that, checkpointing brings the full budget back.
         self.assertEqual((found[4096], found[1024], found[0]), ((False, 4096), (False, 1024), (True, 4096)))
