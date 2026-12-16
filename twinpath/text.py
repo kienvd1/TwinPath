@@ -62,9 +62,16 @@ def cut(ids, limit):
     return ids[:limit]
 
 
+@lru_cache(maxsize=None)
+def control_ids(tok):
+    """Every ID outside the ordinary vocabulary. Besides the special tokens these are the other added tokens, such as
+    Qwen's <tool_call>: the tokenizer matches them inside plain text too, and they stand for no bytes of it."""
+    return frozenset(tok.all_special_ids) | frozenset(tok.get_added_vocab().values())
+
+
 def spells_control(tok, text):
     """True if the text would produce a control token, which a model must never read inside plain text."""
-    return bool(set(tok.encode(text, add_special_tokens=False)) & set(tok.all_special_ids))
+    return not control_ids(tok).isdisjoint(tok.encode(text, add_special_tokens=False))
 
 
 def padded(sequences, pad, device):

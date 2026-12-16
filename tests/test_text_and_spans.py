@@ -114,6 +114,12 @@ class SpansTest(unittest.TestCase):
         align(s, t, self.sb, self.tb, 100)
 
 
+def row(i, prompt="Why?", chosen="Because.", rejected="No idea.", scores=(5, 2), roles=("user", "assistant")):
+    return {"prompt_id": str(i), "prompt": prompt, "score_chosen": scores[0], "score_rejected": scores[1],
+            "chosen": [{"role": r, "content": c} for r, c in zip(roles, (prompt, chosen))],
+            "rejected": [{"role": r, "content": c} for r, c in zip(roles, (prompt, rejected))]}
+
+
 class DataTest(unittest.TestCase):
     def test_entry_point_prepares_the_requested_pair(self):
         with patch.object(data, "load") as load, patch.object(data, "prepare") as prepare:
@@ -124,11 +130,6 @@ class DataTest(unittest.TestCase):
     def test_cleaning_rules(self):
         with tempfile.TemporaryDirectory() as root:
             cfg = config(root)
-
-            def row(i, prompt="Why?", chosen="Because.", rejected="No idea.", scores=(5, 2), roles=("user", "assistant")):
-                return {"prompt_id": str(i), "prompt": prompt, "score_chosen": scores[0], "score_rejected": scores[1],
-                        "chosen": [{"role": r, "content": c} for r, c in zip(roles, (prompt, chosen))],
-                        "rejected": [{"role": r, "content": c} for r, c in zip(roles, (prompt, rejected))]}
             records = [row(0), row(1), row(2, "Benchmark?"), row(3, "Held out?"), row(4, "Empty?", chosen=" "),
                        row(5, "Same?", chosen="a", rejected="a"), row(6, "Control <eos>?"), row(7, "Long "*80),
                        row(8, "Tied?", scores=(3, 3)), row(9, "Accents: Café?"),
@@ -141,6 +142,21 @@ class DataTest(unittest.TestCase):
             self.assertEqual(why["repeated prompt"], 1)
             self.assertEqual(why["prompt too long"], 1)
             self.assertEqual(why["control token in text"], 1)
+
+    def test_added_tokens_without_the_special_flag_are_control_tokens_too(self):
+        """Qwen's <tool_call> is such a token. It has no bytes, so an answer that spells it cannot be aligned."""
+        with tempfile.TemporaryDirectory() as root:
+            cfg = config(root)
+            student, teacher = text.tokenizer(cfg.student_sft), text.tokenizer(cfg.teacher)
+            teacher.add_tokens(["<tool>"])
+            self.assertNotIn(teacher.convert_tokens_to_ids("<tool>"), teacher.all_special_ids)
+            self.assertTrue(text.spells_control(teacher, "Call <tool> now"))
+            self.assertFalse(text.spells_control(student, "Call <tool> now"))
+            self.assertFalse(text.spells_control(teacher, "Call a tool now"))
+            records = [row(0), row(1, "Call <tool> now?"), row(2, "And then?", chosen="Use <tool>.")]
+            kept, why = data.clean(records, cfg, skip_ids=set(), skip_prompts=set())
+            self.assertEqual([r["id"] for r in kept], ["0"])
+            self.assertEqual(why, {"control token in text": 2})
 
     def test_prompts_and_stops(self):
         with tempfile.TemporaryDirectory() as root:
