@@ -2,6 +2,7 @@
 import json
 import math
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -220,26 +221,33 @@ class SchedulerTest(unittest.TestCase):
 class StopTest(unittest.TestCase):
     """Jobs run in sessions of their own, so nothing but the coordinator can take them along when it ends."""
 
-    def stopped_by(self, number):
-        with tempfile.TemporaryDirectory() as root:
-            pid = Path(root)/"pid"
-            job = f"import os, pathlib, time; pathlib.Path({str(pid)!r}).write_text(str(os.getpid())); time.sleep(300)"
-            script = ("import pathlib, sys; import run; from twinpath import config as settings; "
-                      "cfg = settings.namespace({'pair': 'tiny'}); "
-                      f"cfg.out = pathlib.Path({root!r})/'tiny'; "
-                      f"jobs = [run.Job('sleep', [sys.executable, '-c', {job!r}], [], False)]; "
-                      "run.attended(run.Scheduler(cfg, jobs, []))")
-            coordinator = subprocess.Popen([sys.executable, "-c", script], cwd=settings.ROOT, stdout=subprocess.DEVNULL)
-            self.addCleanup(coordinator.kill)
-            for _ in range(300):
-                if pid.exists() and pid.read_text():
-                    break
-                time.sleep(.1)
-            job_pid = int(pid.read_text())
-            self.addCleanup(lambda: os.kill(job_pid, signal.SIGKILL) if alive(job_pid) else None)
+    def started(self, **options):
+        """A coordinator with one sleeping job. Returns the coordinator and the process ID of the job."""
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        pid = Path(root)/"pid"
+        job = f"import os, pathlib, time; pathlib.Path({str(pid)!r}).write_text(str(os.getpid())); time.sleep(300)"
+        script = ("import pathlib, sys; import run; from twinpath import config as settings; "
+                  "cfg = settings.namespace({'pair': 'tiny'}); "
+                  f"cfg.out = pathlib.Path({root!r})/'tiny'; "
+                  f"jobs = [run.Job('sleep', [sys.executable, '-c', {job!r}], [], False)]; "
+                  "run.attended(run.Scheduler(cfg, jobs, []))")
+        coordinator = subprocess.Popen([sys.executable, "-c", script], cwd=settings.ROOT,
+                                       **({"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL} | options))
+        self.addCleanup(coordinator.kill)
+        for _ in range(300):
+            if pid.exists() and pid.read_text():
+                break
+            time.sleep(.1)
+        job_pid = int(pid.read_text())
+        self.addCleanup(lambda: os.kill(job_pid, signal.SIGKILL) if alive(job_pid) else None)
+        return coordinator, job_pid
+
+    def stopped_by(self, *numbers, **options):
+        coordinator, job_pid = self.started(**options)
+        for number in numbers:
             coordinator.send_signal(number)
-            code = coordinator.wait(timeout=90)
-            return code, alive(job_pid)
+        return coordinator.wait(timeout=90), alive(job_pid)
 
     def test_ctrl_c_stops_the_running_jobs(self):
         self.assertEqual(self.stopped_by(signal.SIGINT), (130, False))
@@ -249,6 +257,35 @@ class StopTest(unittest.TestCase):
 
     def test_a_closed_terminal_stops_the_running_jobs(self):
         self.assertEqual(self.stopped_by(signal.SIGHUP), (130, False))
+
+    def test_signals_that_arrive_together_stop_the_running_jobs(self):
+        # A session that ends sends more than one.
+        self.assertEqual(self.stopped_by(signal.SIGHUP, signal.SIGTERM), (130, False))
+        self.assertEqual(self.stopped_by(signal.SIGINT, signal.SIGHUP), (130, False))
+
+    def test_the_jobs_stop_when_nothing_can_be_printed_any_more(self):
+        coordinator, job_pid = self.started(stdout=subprocess.PIPE)
+        coordinator.stdout.close()   # as when the terminal is gone, or the tee behind a pipe
+        coordinator.send_signal(signal.SIGTERM)
+        self.assertEqual((coordinator.wait(timeout=90), alive(job_pid)), (130, False))
+
+    def test_a_terminal_that_is_gone_stops_the_running_jobs(self):
+        import fcntl, pty, termios
+        master, slave = pty.openpty()
+        coordinator, job_pid = self.started(stdin=slave, stdout=slave, start_new_session=True,
+                                            preexec_fn=lambda: fcntl.ioctl(slave, termios.TIOCSCTTY, 0))
+        os.close(slave)
+        os.close(master)   # the kernel sends SIGHUP to the process that owns the terminal
+        self.assertEqual((coordinator.wait(timeout=90), alive(job_pid)), (130, False))
+
+    def test_nohup_keeps_the_run_when_the_terminal_closes(self):
+        # nohup starts a command with SIGHUP ignored, and the command must leave it so.
+        coordinator, job_pid = self.started(preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))
+        coordinator.send_signal(signal.SIGHUP)
+        time.sleep(2)
+        self.assertEqual((coordinator.poll(), alive(job_pid)), (None, True))
+        coordinator.send_signal(signal.SIGTERM)   # kill still stops it
+        self.assertEqual((coordinator.wait(timeout=90), alive(job_pid)), (130, False))
 
 
 def alive(pid):

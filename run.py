@@ -717,17 +717,29 @@ def attended(scheduler):
     The jobs are in sessions of their own. Without the handlers below, kill and a closed terminal would end this
     process alone, and its jobs would keep their GPUs while the next run starts the same jobs again.
     """
-    def interrupt(*_):
-        raise KeyboardInterrupt
+    stopping = []
 
-    for name in ("SIGTERM", "SIGHUP"):
-        if hasattr(signal, name):
-            signal.signal(getattr(signal, name), interrupt)
+    def interrupt(*_):
+        # Once: a session that ends sends more than one signal, and the second must not interrupt the stop.
+        if not stopping:
+            stopping.append(True)
+            raise KeyboardInterrupt
+
+    for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+        number = getattr(signal, name, None)
+        # nohup starts a command with SIGHUP ignored, so that it outlives its terminal. Leave that as it is.
+        if number is not None and signal.getsignal(number) is not signal.SIG_IGN:
+            signal.signal(number, interrupt)
     try:
         return scheduler.run()
     except KeyboardInterrupt:
-        print("stopping the running jobs", flush=True)
+        stopping.append(True)
         scheduler.stop()
+        try:
+            print("stopping the running jobs", flush=True)
+        except OSError:
+            # The terminal is gone. What is left to print goes nowhere, so that the exit code stays 130.
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         raise SystemExit(130)
 
 
