@@ -21,8 +21,9 @@ from .text import padded
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
 
-# What one more forward pass is taken to cost, in tokens of work. An estimate: it has not been measured on a GPU.
-FORWARD_COST = 2048
+# What one more forward pass is taken to cost, in tokens of work. On an H200, training updates of 16 labelled pairs
+# were fastest or within 2% of it at 1024, for all four models of the two pairs (512, 1024, 2048 and 4096 tried).
+FORWARD_COST = 1024
 # Compute a prompt once for all of its answers. False computes every sequence on its own, as before.
 SHARE_PROMPTS = True
 
