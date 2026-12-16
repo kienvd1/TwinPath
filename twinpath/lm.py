@@ -9,6 +9,7 @@ import math
 import shutil
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
@@ -19,6 +20,9 @@ from .text import padded
 
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
+
+# What one more forward pass is taken to cost, in tokens of work. An estimate: it has not been measured on a GPU.
+FORWARD_COST = 2048
 
 
 def device():
@@ -88,14 +92,52 @@ def head_weight(model):
     return layer.weight
 
 
-def final_states(model, sequences, rows, columns):
-    """Hidden states that enter the output layer, at the given positions of right-padded sequences."""
+def similar(lengths, cost):
+    """Split sequences into groups of similar length: lists of indices, the longest sequences first.
+
+    A group is padded to its longest member. Among all splits, this one has the fewest padded tokens plus cost for
+    each group, so a batch is cut only where that saves more work than one more forward pass takes.
+    """
+    order = sorted(range(len(lengths)), key=lambda i: -lengths[i])
+    sizes, count = np.array([lengths[i] for i in order], dtype=np.float64), len(order)
+    best, start = np.zeros(count+1), [0]*(count+1)   # the least work for the first j sequences, and its last group
+    for j in range(1, count+1):
+        work = best[:j]+sizes[:j]*(j-np.arange(j))+cost
+        start[j] = int(work.argmin())
+        best[j] = work[start[j]]
+    groups, j = [], count
+    while j:
+        groups.append(sorted(order[start[j]:j]))
+        j = start[j]
+    return groups[::-1]
+
+
+def final_states(model, sequences, rows, columns, cost=None):
+    """Hidden states that enter the output layer, at the given positions of right-padded sequences.
+
+    Sequences of similar length share a forward pass, so that a short one is not computed at the length of the
+    longest. No position reads what follows it, so the split changes speed and memory, and no state.
+    """
     dev = next(model.parameters()).device
-    ids = padded(sequences, 0, dev)   # no attention mask: padding sits to the right of every position that is read
     base = core(model)
-    with autocast(dev):
-        states = getattr(base, base.base_model_prefix)(input_ids=ids, use_cache=False).last_hidden_state
-    return states[torch.as_tensor(rows, device=dev), torch.as_tensor(columns, device=dev)]
+    body = getattr(base, base.base_model_prefix)
+    rows, columns = torch.as_tensor(rows, device=dev), torch.as_tensor(columns, device=dev)
+    parts, places = [], []
+    for group in similar([len(s) for s in sequences], FORWARD_COST if cost is None else cost):
+        # No attention mask: padding sits to the right of every position that is read.
+        ids = padded([sequences[i] for i in group], 0, dev)
+        with autocast(dev):
+            states = body(input_ids=ids, use_cache=False).last_hidden_state
+        row = torch.full((len(sequences),), -1, device=dev)   # where each sequence is in this forward pass
+        row[torch.as_tensor(group, device=dev)] = torch.arange(len(group), device=dev)
+        mine = (row[rows] >= 0).nonzero().flatten()
+        parts.append(states[row[rows[mine]], columns[mine]])
+        places.append(mine)
+    if len(parts) == 1:
+        return parts[0]
+    back = torch.empty(len(rows), dtype=torch.long, device=dev)
+    back[torch.cat(places)] = torch.arange(len(rows), device=dev)
+    return torch.cat(parts)[back]
 
 
 def _token_logps(states, weight, targets):
