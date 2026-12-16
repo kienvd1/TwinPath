@@ -207,6 +207,18 @@ class RemoteTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.cluster.prepare_run(self.cfg)
 
+    def test_a_finished_job_ends_cleanly_while_the_coordinator_still_listens(self):
+        self.there.mkdir(parents=True)
+        wrapper = subprocess.Popen([sys.executable, "-m", "twinpath.remote", "run", "--run-dir", str(self.there), "--",
+                                    "-c", "print('done')"], cwd=settings.ROOT, stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:   # the input stays open, as over ssh, until the wrapper has ended
+            self.assertEqual(wrapper.wait(timeout=60), 0, wrapper.stderr.read().decode(errors="replace"))
+            self.assertEqual(wrapper.stdout.read().strip(), b"done")
+        finally:
+            for pipe in (wrapper.stdin, wrapper.stdout, wrapper.stderr):
+                pipe.close()
+
     def test_the_job_stops_when_the_coordinator_goes(self):
         folder = self.there
         folder.mkdir(parents=True)
