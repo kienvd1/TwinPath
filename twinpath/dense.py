@@ -213,9 +213,10 @@ class Batch:
         offsets = np.concatenate(([0], np.cumsum(lengths)[:-1]))
         owner = np.repeat(np.arange(len(items)), lengths)
         columns = np.concatenate([np.arange(n)+len(p)-1 for (p, *_), n in zip(items, lengths)])
-        own = final_states(self.model, sequences, owner, columns)
+        stems = [len(p) for p, *_ in items]   # answers of one prompt in a group are computed behind one copy of it
+        own = final_states(self.model, sequences, owner, columns, stems=stems)
         with torch.no_grad():
-            ref = final_states(self.reference, sequences, owner, columns)
+            ref = final_states(self.reference, sequences, owner, columns, stems=stems)
         tokens = None if fast else torch.as_tensor(np.concatenate([y for _, y, *_ in items]),
                                                     device=self.dev, dtype=torch.long)
         reverse = torch.as_tensor(np.repeat([r for *_, r in items], lengths), device=self.dev, dtype=torch.bool)

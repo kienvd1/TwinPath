@@ -561,6 +561,55 @@ class ForwardTest(unittest.TestCase):
         self.assertGreater(found[0][1].abs().max().item(), 1e-3)
 
 
+class SharedPromptTest(unittest.TestCase):
+    """The answers of one prompt are computed behind a single copy of the prompt."""
+
+    def setUp(self):
+        rng = random.Random(1)
+        draw = lambda n: [rng.randrange(60) for _ in range(n)]
+        prompts = [draw(9), draw(4), draw(13), draw(6)]
+        self.items = [(prompts[0], draw(7)), (prompts[0], draw(3)), (prompts[1], draw(11)), (prompts[2], draw(2)),
+                      (prompts[2], draw(9)), (prompts[2], draw(5)), (list(prompts[0]), draw(4)), (prompts[3], draw(1))]
+        self.sequences = [p+y for p, y in self.items]
+        self.stems = [len(p) for p, _ in self.items]
+        # Every position from the last prompt token on, as the trainers read them, in a mixed order.
+        places = [(i, k) for i, (p, y) in enumerate(self.items) for k in range(len(p)-1, len(p)+len(y))]
+        random.Random(2).shuffle(places)
+        self.rows, self.columns = [i for i, _ in places], [k for _, k in places]
+
+    def run_once(self, stems, cost):
+        model, computed = tiny(60, 16, 3, 1).train(), []
+        model.model.embed_tokens.register_forward_hook(lambda module, inputs, output: computed.append(inputs[0].numel()))
+        states = final_states(model, self.sequences, self.rows, self.columns, cost, stems)
+        (states*torch.linspace(-1, 1, states.numel()).reshape(states.shape)).sum().backward()
+        return states.detach(), torch.cat([p.grad.flatten() for p in model.model.parameters()]), sum(computed)
+
+    def test_states_and_gradients_equal_those_of_separate_sequences(self):
+        apart = self.run_once(None, 10**9)
+        for cost in (10**9, 1):
+            shared = self.run_once(self.stems, cost)
+            torch.testing.assert_close(shared[0], apart[0], rtol=1e-4, atol=1e-5)
+            torch.testing.assert_close(shared[1], apart[1], rtol=1e-4, atol=1e-5)
+        self.assertGreater(apart[1].abs().max().item(), 1e-3)
+
+    def test_a_shared_prompt_is_computed_once(self):
+        longest = max(map(len, self.sequences))
+        self.assertEqual(self.run_once(None, 10**9)[2], longest*len(self.sequences))
+        # Four prompts are left, the one repeated as a copy included. With every length in a pass of its own, no padding:
+        real = sum(len(p) for p in {tuple(p) for p, _ in self.items})+sum(len(y) for _, y in self.items)
+        self.assertEqual(self.run_once(self.stems, 0)[2], real)
+
+    def test_answer_log_probabilities_match_a_direct_pass(self):
+        from twinpath.lm import token_logps
+        model = tiny(60, 16, 3, 1)
+        with torch.no_grad():
+            found, owner = token_logps(model, self.items)
+            for i, (prompt, answer) in enumerate(self.items):
+                out = model(input_ids=torch.tensor([prompt+answer])).logits[0].float().log_softmax(-1)
+                direct = torch.stack([out[len(prompt)-1+k, t] for k, t in enumerate(answer)])
+                torch.testing.assert_close(found[owner == i], direct, rtol=1e-4, atol=1e-5)
+
+
 class UpdaterTest(unittest.TestCase):
     def test_schedule(self):
         self.assertAlmostEqual(schedule(0, 100, .05), .2)
