@@ -23,6 +23,8 @@ torch.backends.cudnn.allow_tf32 = True
 
 # What one more forward pass is taken to cost, in tokens of work. An estimate: it has not been measured on a GPU.
 FORWARD_COST = 2048
+# Compute a prompt once for all of its answers. False computes every sequence on its own, as before.
+SHARE_PROMPTS = True
 
 
 def device():
@@ -112,26 +114,72 @@ def similar(lengths, cost):
     return groups[::-1]
 
 
-def final_states(model, sequences, rows, columns, cost=None):
+def packed(sequences, trees, dev):
+    """Model inputs for one forward pass over trees: (sequences that start with the same prompt, its length).
+
+    A tree is one row: the prompt, then what follows it in each of its sequences. Each of these parts sees the prompt
+    and itself, and counts its positions from the end of the prompt, as it would in a sequence of its own.
+    """
+    if all(len(members) == 1 for members, _ in trees):
+        # No attention mask: padding sits to the right of every position that is read.
+        return {"input_ids": padded([sequences[members[0]] for members, _ in trees], 0, dev)}
+    ids, places, parts = [], [], []   # of every slot: token, position, and part (0 the prompt, -1 padding)
+    for members, shared in trees:
+        row, place, part = list(sequences[members[0]][:shared]), list(range(shared)), [0]*shared
+        for k, i in enumerate(members):
+            rest = sequences[i][shared:]
+            row += rest
+            place += range(shared, shared+len(rest))
+            part += [k+1]*len(rest)
+        ids.append(row)
+        places.append(place)
+        parts.append(part)
+    ids, places, parts = padded(ids, 0, dev), padded(places, 0, dev), padded(parts, -1, dev)
+    slot = torch.arange(ids.shape[1], device=dev)
+    # sees[row, a, b]: slot a reads slot b. Padding reads itself, so that no slot is left without anything to read.
+    sees = (slot[None, :] <= slot[:, None]) & ((parts[:, None, :] == 0) | (parts[:, None, :] == parts[:, :, None]))
+    return {"input_ids": ids, "position_ids": places, "attention_mask": sees[:, None]}
+
+
+def final_states(model, sequences, rows, columns, cost=None, stems=None):
     """Hidden states that enter the output layer, at the given positions of right-padded sequences.
 
     Sequences of similar length share a forward pass, so that a short one is not computed at the length of the
     longest. No position reads what follows it, so the split changes speed and memory, and no state.
+
+    stems[i] is the length of the prompt that sequence i starts with. Sequences with the same prompt are then
+    computed behind one copy of it (see packed), which gives the same states with fewer tokens.
     """
     dev = next(model.parameters()).device
     base = core(model)
     body = getattr(base, base.base_model_prefix)
-    rows, columns = torch.as_tensor(rows, device=dev), torch.as_tensor(columns, device=dev)
+    found = {}
+    for i, sequence in enumerate(sequences):
+        share = stems is not None and SHARE_PROMPTS
+        found.setdefault((stems[i], tuple(sequence[:stems[i]])) if share else i, []).append(i)
+    trees, lengths = [], []
+    stem, start, line, batch = ([0]*len(sequences) for _ in range(4))   # of every sequence, see below
+    for members in found.values():
+        shared = stems[members[0]] if len(members) > 1 else len(sequences[members[0]])
+        at = shared
+        for i in members:
+            stem[i], start[i] = shared, at   # the prompt's length, and where the rest of the sequence begins in its row
+            at += len(sequences[i])-shared
+        trees.append((members, shared))
+        lengths.append(at)
+    forwards = similar(lengths, FORWARD_COST if cost is None else cost)
+    for g, group in enumerate(forwards):
+        for k, t in enumerate(group):
+            for i in trees[t][0]:
+                batch[i], line[i] = g, k   # the forward pass that computes the sequence, and its row there
+    rows, columns, stem, start, line, batch = (torch.as_tensor(x, device=dev) for x in (rows, columns, stem, start, line, batch))
+    columns = torch.where(columns < stem[rows], columns, start[rows]+columns-stem[rows])
     parts, places = [], []
-    for group in similar([len(s) for s in sequences], FORWARD_COST if cost is None else cost):
-        # No attention mask: padding sits to the right of every position that is read.
-        ids = padded([sequences[i] for i in group], 0, dev)
+    for g, group in enumerate(forwards):
         with autocast(dev):
-            states = body(input_ids=ids, use_cache=False).last_hidden_state
-        row = torch.full((len(sequences),), -1, device=dev)   # where each sequence is in this forward pass
-        row[torch.as_tensor(group, device=dev)] = torch.arange(len(group), device=dev)
-        mine = (row[rows] >= 0).nonzero().flatten()
-        parts.append(states[row[rows[mine]], columns[mine]])
+            states = body(**packed(sequences, [trees[t] for t in group], dev), use_cache=False).last_hidden_state
+        mine = (batch[rows] == g).nonzero().flatten()
+        parts.append(states[line[rows[mine]], columns[mine]])
         places.append(mine)
     if len(parts) == 1:
         return parts[0]
@@ -150,7 +198,7 @@ def token_logps(model, items, chunk=2048):
     sequences = [p+y for p, y in items]
     owner = [i for i, (_, y) in enumerate(items) for _ in y]
     columns = [len(p)-1+k for p, y in items for k in range(len(y))]
-    states = final_states(model, sequences, owner, columns)
+    states = final_states(model, sequences, owner, columns, stems=[len(p) for p, _ in items])
     dev = states.device
     targets = torch.tensor([t for _, y in items for t in y], device=dev)
     weight = head_weight(model).float()
